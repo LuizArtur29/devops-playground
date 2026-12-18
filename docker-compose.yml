@@ -61,11 +61,11 @@ services:
       retries: 3
 
   helpdesk-api:
-    image: helpdesk-api:1.0.0
+    image: helpdesk-api:wolfi-amd64
     container_name: helpdesk-api-app
-    build:
-      context: backend
-      dockerfile: infra/docker/Dockerfile
+    #build:
+     # context: backend
+     # dockerfile: infra/docker/Dockerfile
     networks:
       - helpdesk-network
     ports:

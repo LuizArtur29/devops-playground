@@ -1,0 +1,35 @@
+contents:
+  keyring:
+    - https://packages.wolfi.dev/os/wolfi-signing.rsa.pub
+    - ./melange.rsa.pub
+
+  repositories:
+    - https://packages.wolfi.dev/os
+    - '@local /work/packages'
+
+  packages:
+    - openjdk-21-jre
+    - ca-certificates-bundle
+    - helpdesk-api@local
+
+accounts:
+  groups:
+    - groupname: nonroot
+      gid: 65532
+
+  users:
+    - username: nonroot
+      uid: 65532
+      gid: 65532
+
+  run-as: nonroot
+
+work-dir: /app
+
+entrypoint:
+  command: /usr/lib/jvm/java-21-openjdk/bin/java
+
+cmd: "-jar /app/app.jar"
+
+archs:
+  - amd64

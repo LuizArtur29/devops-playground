@@ -1,0 +1,967 @@
+# Container Image Supply Chain
+
+> **Status:** implementação local validada; Container Build CI planejada, ainda sem execução comprovada no GitHub Actions.
+
+
+## Visão geral
+
+Este documento descreve a arquitetura atualmente utilizada para construir e empacotar a imagem do backend do projeto `devops-playground`.
+
+O objetivo da refatoração foi separar claramente as responsabilidades de build e runtime, reduzir a superfície de ataque da imagem final, aumentar a reprodutibilidade do processo e introduzir conceitos de supply chain security no fluxo de entrega da aplicação.
+
+A arquitetura atual utiliza:
+
+- Wolfi como base do ambiente de build;
+- Maven Wrapper para controlar a versão do Maven;
+- checksum SHA-256 para validar a distribuição do Maven;
+- Melange para empacotar a aplicação como APK;
+- assinatura do APK;
+- geração de SBOM SPDX durante o empacotamento;
+- apko para composição da imagem OCI final;
+- lockfile do apko para registrar e controlar o grafo resolvido de pacotes (com modo de regeneração para CI de validação);
+- runtime non-root;
+- runtime sem shell;
+- runtime sem gerenciador de pacotes.
+
+---
+
+## Arquitetura do fluxo
+
+O fluxo completo é:
+
+```text
+Código-fonte
+    |
+    v
+Dockerfile
+Wolfi Builder
+    |
+    v
+OpenJDK 21 JDK
+    |
+    v
+Maven Wrapper
+versão + SHA-256
+    |
+    v
+Spring Boot JAR
+    |
+    v
+Melange
+    |
+    v
+APK assinado
+    |
+    +----> SBOM SPDX
+    |
+    v
+apko
+apko.yaml + apko.lock.json
+    |
+    v
+Imagem OCI
+Wolfi + OpenJDK 21 JRE + helpdesk-api
+    |
+    v
+Runtime non-root
+sem shell
+sem apk
+```
+
+O Dockerfile não é mais responsável pela imagem final de runtime.
+
+Ele existe somente como ambiente de build da aplicação.
+
+A imagem final é produzida pelo apko a partir do pacote APK gerado pelo Melange.
+
+---
+
+# 1. Dockerfile de build
+
+Arquivo:
+
+```text
+backend/Dockerfile
+```
+
+Conteúdo atual:
+
+```dockerfile
+FROM cgr.dev/chainguard/wolfi-base@sha256:d59fd2d1d21e913b12a8d56064e9aaf61f818289bd18b17132a0c4fde2358cea AS builder
+
+WORKDIR /workspace
+
+RUN apk add --no-cache \
+    openjdk-21-default-jdk=21.0.12.1-r2
+
+COPY mvnw .
+COPY .mvn .mvn
+COPY pom.xml .
+
+RUN ./mvnw -B dependency:go-offline
+
+COPY src src
+
+RUN ./mvnw -B package -DskipTests
+```
+
+## Responsabilidade
+
+Esse estágio é responsável apenas por:
+
+1. criar um ambiente de build baseado em Wolfi;
+2. instalar o JDK 21;
+3. baixar as dependências Maven;
+4. compilar a aplicação;
+5. gerar o JAR do Spring Boot.
+
+O runtime não é criado pelo Dockerfile.
+
+---
+
+## Base Wolfi fixada por digest
+
+A imagem utilizada no builder é:
+
+```text
+cgr.dev/chainguard/wolfi-base@sha256:d59fd2d1d21e913b12a8d56064e9aaf61f818289bd18b17132a0c4fde2358cea
+```
+
+O uso de digest evita que o conteúdo da imagem mude silenciosamente mantendo apenas a mesma tag.
+
+Isso melhora:
+
+- previsibilidade;
+- auditabilidade;
+- reprodutibilidade;
+- controle sobre atualizações da base.
+
+---
+
+## JDK fixado por versão
+
+O builder instala:
+
+```text
+openjdk-21-default-jdk=21.0.12.1-r2
+```
+
+O pacote é instalado explicitamente com uma versão determinada.
+
+Isso evita que uma atualização do repositório Wolfi altere automaticamente o JDK utilizado no build.
+
+---
+
+# 2. Maven Wrapper
+
+A aplicação utiliza Maven Wrapper.
+
+Arquivos relevantes:
+
+```text
+backend/mvnw
+backend/.mvn/
+backend/.mvn/wrapper/maven-wrapper.properties
+```
+
+A distribuição atualmente utilizada é:
+
+```text
+Apache Maven 3.9.16
+```
+
+O Maven não é instalado como pacote dentro do builder.
+
+O próprio wrapper controla qual versão deve ser utilizada.
+
+---
+
+## Verificação SHA-256
+
+O arquivo `maven-wrapper.properties` possui checksum da distribuição Maven.
+
+Valor atualmente validado:
+
+```text
+5af3b743dd8b876b5c45da33b676251e5f1687712644abb4ee519ca56e1d89ce
+```
+
+Essa verificação reduz o risco de o wrapper executar uma distribuição Maven diferente da esperada.
+
+O fluxo é:
+
+```text
+mvnw
+  |
+  v
+download Maven 3.9.16
+  |
+  v
+verificação SHA-256
+  |
+  v
+execução do Maven
+```
+
+---
+
+# 3. `.dockerignore`
+
+O contexto enviado ao Docker é controlado por uma estratégia de allow-list.
+
+A ideia é começar ignorando tudo e permitir apenas os arquivos necessários ao build.
+
+Exemplo:
+
+```dockerignore
+**
+
+!Dockerfile
+!pom.xml
+!mvnw
+!.mvn/
+!.mvn/**
+!src/
+!src/**
+```
+
+Isso reduz:
+
+- tamanho do contexto;
+- envio acidental de arquivos sensíveis;
+- arquivos desnecessários disponíveis durante o build;
+- possibilidade de alteração do cache por arquivos irrelevantes.
+
+---
+
+# 4. Artefato Java
+
+O Maven gera o JAR em:
+
+```text
+/workspace/target/backend-0.0.1-SNAPSHOT.jar
+```
+
+O script de build extrai esse arquivo do container builder e o coloca em:
+
+```text
+backend/target/backend-0.0.1-SNAPSHOT.jar
+```
+
+Esse JAR passa a ser a entrada para o Melange.
+
+---
+
+# 5. Melange
+
+Arquivo de configuração:
+
+```text
+backend/melange.yaml
+```
+
+O Melange é utilizado para transformar o JAR da aplicação em um pacote APK.
+
+Fluxo:
+
+```text
+Spring Boot JAR
+      |
+      v
+melange.yaml
+      |
+      v
+helpdesk-api APK
+```
+
+O pacote gerado atualmente possui nome semelhante a:
+
+```text
+helpdesk-api-0.0.1-r0.apk
+```
+
+e é armazenado em:
+
+```text
+backend/packages/x86_64/
+```
+
+---
+
+## Estrutura do pacote
+
+O APK gerado inclui a aplicação em:
+
+```text
+/app/app.jar
+```
+
+Durante a inspeção do pacote foi confirmada uma estrutura equivalente a:
+
+```text
+.SIGN.RSA256.melange.rsa.pub
+.PKGINFO
+.melange.yaml
+app/
+app/app.jar
+var/lib/db/sbom/helpdesk-api-0.0.1-r0.spdx.json
+```
+
+---
+
+# 6. Assinatura do APK
+
+O Melange assina o APK gerado.
+
+Chaves utilizadas:
+
+```text
+backend/melange.rsa
+backend/melange.rsa.pub
+```
+
+A chave privada:
+
+```text
+backend/melange.rsa
+```
+
+não deve ser versionada.
+
+Ela deve permanecer protegida e ignorada pelo Git.
+
+A chave pública:
+
+```text
+backend/melange.rsa.pub
+```
+
+é utilizada pelo apko para confiar no repositório local onde o pacote da aplicação é disponibilizado.
+
+---
+
+## Segurança da chave privada
+
+A chave privada possui permissões restritas.
+
+Exemplo esperado:
+
+```text
+600
+```
+
+Ela deve ser legível somente pelo usuário proprietário.
+
+---
+
+# 7. SBOM
+
+Durante o empacotamento com Melange é gerado um SBOM no formato SPDX.
+
+Arquivo observado dentro do APK:
+
+```text
+var/lib/db/sbom/helpdesk-api-0.0.1-r0.spdx.json
+```
+
+SBOM significa:
+
+```text
+Software Bill of Materials
+```
+
+Ele representa um inventário de componentes relacionados ao artefato.
+
+O SBOM pode posteriormente ser utilizado em etapas como:
+
+- análise de vulnerabilidades;
+- auditoria;
+- inventário de dependências;
+- geração de attestations;
+- políticas de supply chain;
+- investigação de CVEs.
+
+---
+
+# 8. apko
+
+Arquivo principal:
+
+```text
+backend/apko.yaml
+```
+
+O apko é responsável por criar a imagem OCI final.
+
+Diferentemente de um Dockerfile tradicional de runtime, o apko monta a imagem diretamente a partir dos pacotes declarados.
+
+A imagem atual contém essencialmente:
+
+```text
+OpenJDK 21 JRE
++
+certificados
++
+helpdesk-api
+```
+
+A aplicação é instalada através do APK produzido pelo Melange.
+
+---
+
+## Repositório local
+
+O apko utiliza um repositório local criado durante o build do pacote.
+
+O pacote:
+
+```text
+helpdesk-api
+```
+
+é instalado a partir desse repositório.
+
+A chave pública do Melange é adicionada ao keyring para permitir a validação do pacote assinado.
+
+---
+
+# 9. Runtime Java
+
+A configuração do `backend/apko.yaml` utiliza `openjdk-21-jre`. O binário de entrada é:
+
+```text
+/usr/lib/jvm/java-21-openjdk/bin/java
+```
+
+Na primeira validação, o runtime informou Java `21.0.12.1-r2`. Em uma execução posterior de `APKO_LOCK_MODE=regenerate`, o teste local informou:
+
+```text
+openjdk version "21.0.12.1" 2026-08-18
+OpenJDK Runtime Environment openjdk-21-21.0.12.1-r4
+OpenJDK 64-Bit Server VM openjdk-21-21.0.12.1-r4 (mixed mode, sharing)
+```
+
+Essa diferença de revisão é um exemplo prático de por que **regenerar o lockfile não é o mesmo que validar um conjunto imutável de dependências**. O JDK do estágio builder, por sua vez, permanece configurado explicitamente como `openjdk-21-default-jdk=21.0.12.1-r2`.
+
+---
+
+# 10. Entrypoint e comando
+
+A imagem final foi validada com:
+
+```text
+Entrypoint=["/usr/lib/jvm/java-21-openjdk/bin/java"]
+Cmd=["-jar","/app/app.jar"]
+```
+
+O processo principal do container é, portanto:
+
+```text
+/usr/lib/jvm/java-21-openjdk/bin/java -jar /app/app.jar
+```
+
+Não existe shell intermediário no processo de inicialização.
+
+---
+
+# 11. Usuário non-root
+
+A imagem é executada com:
+
+```text
+UID 65532
+```
+
+Valor validado:
+
+```text
+User=65532
+```
+
+Isso evita executar a aplicação como `root`.
+
+O objetivo é reduzir o impacto de uma eventual exploração da aplicação ou do runtime.
+
+---
+
+# 12. Runtime sem shell
+
+Foi testada a existência de:
+
+```text
+/bin/sh
+```
+
+O Docker retornou:
+
+```text
+stat /bin/sh: no such file or directory
+```
+
+Portanto o runtime final não possui `/bin/sh`.
+
+A ausência de shell reduz ferramentas disponíveis dentro da imagem e diminui a superfície de ataque.
+
+---
+
+# 13. Runtime sem package manager
+
+Também foi testada a existência de:
+
+```text
+/sbin/apk
+```
+
+O Docker retornou:
+
+```text
+stat /sbin/apk: no such file or directory
+```
+
+Portanto o runtime final não contém o gerenciador de pacotes APK.
+
+Isso evita alterações do ambiente através de instalação de novos pacotes durante a execução.
+
+---
+
+# 14. apko lockfile
+
+Arquivo versionável: `backend/apko.lock.json`.
+
+O `apko lock` resolve e registra o conjunto de pacotes da imagem, incluindo dependências. A construção usa `apko build ... --lockfile apko.lock.json`. Esse controle é específico da resolução de pacotes do apko: ele **não fixa automaticamente** dependências Maven, o código-fonte, o conteúdo do JAR nem todas as demais entradas do build.
+
+## Modos no `scripts/build-image.sh`
+
+O script suporta `APKO_LOCK_MODE` com dois valores:
+
+| Modo | Comportamento | Uso |
+|---|---|---|
+| `existing` (padrão) | Usa o `backend/apko.lock.json` presente, sem regenerá-lo | Build local controlado |
+| `regenerate` | Executa `apko lock apko.yaml` **depois** de gerar o APK local | Validação do fluxo com pacote novo |
+
+```bash
+# Utiliza o lockfile existente
+./scripts/build-image.sh
+
+# Regenera o lockfile para o APK da execução atual
+APKO_LOCK_MODE=regenerate ./scripts/build-image.sh
+```
+
+**Atenção:** o APK local pode mudar de conteúdo e assinatura entre execuções. Regenerar o lockfile pode atualizar também pacotes Wolfi; na prática observamos uma mudança do runtime Java de `r2` para `r4`. Portanto, o modo `regenerate` **não demonstra reprodução byte a byte** e não deve atualizar automaticamente o lockfile versionado em um commit.
+
+Para uma CI de release, a atualização de dependências deve ocorrer em um processo deliberado de revisão; será preciso também tratar a identidade de assinatura e a estabilidade do APK local.
+
+## Validação local em 18 de dezembro de 2026
+
+O apko v1.4.6 falhou durante a composição do SBOM SPDX do pacote Wolfi `PQC-MLDSA-1-r0`. O script passou a utilizar o apko v1.5.21, fixado por digest.
+
+Com a nova versão, os modos `existing` e `regenerate` completaram o build e passaram em `scripts/validate-image.sh`. O lockfile gerado permaneceu idêntico ao anterior, com 51 pacotes, incluindo o runtime `openjdk-21-jre=21.0.13.1-r2`. Os SBOMs SPDX 2.3 foram gerados nos dois builds.
+
+Esse resultado demonstra a estabilidade das entradas testadas localmente, incluindo o JAR reutilizado do cache e a mesma chave de assinatura do Melange. A validação em runner limpo com chave efêmera ainda depende da execução do workflow no GitHub Actions.
+
+---
+
+# 15. Imagem final
+
+Nome utilizado localmente:
+
+```text
+helpdesk-api:wolfi-amd64
+```
+
+Tamanho observado via `docker image inspect`:
+
+```text
+434473071 bytes
+```
+
+aproximadamente:
+
+```text
+414 MiB
+```
+
+Esse valor corresponde ao tamanho descompactado reportado pelo Docker.
+
+O arquivo OCI gerado pelo apko pode possuir tamanho em disco significativamente menor por utilizar camadas comprimidas.
+
+---
+
+# 16. Script de build
+
+Arquivo: `scripts/build-image.sh`.
+
+O script orquestra somente a **construção e o carregamento local** da imagem; os testes foram extraídos para `scripts/validate-image.sh`.
+
+```text
+verificar pré-requisitos e arquivos
+             |
+             v
+Docker builder (Wolfi + Maven Wrapper)
+             |
+             v
+extrair backend-0.0.1-SNAPSHOT.jar
+             |
+             v
+limpar artefatos de builds anteriores
+             |
+             v
+Melange -> APK assinado + SBOM
+             |
+             v
+ajustar ownership dos pacotes
+             |
+             v
+apko lock (apenas no modo regenerate)
+             |
+             v
+apko build --lockfile -> OCI tar
+             |
+             v
+ajustar ownership do tar
+             |
+             v
+docker load
+```
+
+## Execução
+
+Na raiz do repositório:
+
+```bash
+./scripts/build-image.sh
+./scripts/validate-image.sh helpdesk-api:wolfi-amd64
+```
+
+Para testar a regeneração do lockfile:
+
+```bash
+APKO_LOCK_MODE=regenerate ./scripts/build-image.sh
+./scripts/validate-image.sh helpdesk-api:wolfi-amd64
+```
+
+O `build-image.sh` termina com `Build Completed Successfully` quando conclui o processo de build e load. O `validate-image.sh` emite `Runtime validation passed` quando os testes passam. São **resultados distintos**.
+
+A versão `backend-0.0.1-SNAPSHOT.jar` ainda está fixa no script e no `melange.yaml`; a parametrização do nome/versão está pendente.
+
+---
+
+# 17. Validações automáticas — `validate-image.sh`
+
+Arquivo: `scripts/validate-image.sh`.
+
+Esse script é executável localmente e poderá ser chamado por GitHub Actions, para evitar duplicação da lógica de teste.
+
+```bash
+./scripts/validate-image.sh helpdesk-api:wolfi-amd64
+```
+
+Ele valida:
+
+1. A existência da imagem no Docker local.
+2. `.Config.User` igual a `65532` (não-root).
+3. Entrypoint exatamente `[/usr/lib/jvm/java-21-openjdk/bin/java]`.
+4. `Cmd` exatamente `["-jar", "/app/app.jar"]`.
+5. `java -version` indicando OpenJDK 21.
+6. Existência de `/app/app.jar` e do binário Java no filesystem exportado.
+7. Ausência dos caminhos específicos `/bin/sh` e `/sbin/apk` no filesystem exportado.
+
+O script utiliza `docker create` + `docker export` para verificar caminhos do filesystem sem considerar qualquer falha de `docker run` como prova de ausência. Os containers e arquivos temporários de inspeção são limpos ao final.
+
+**Limite do teste:** a ausência de `/bin/sh` e `/sbin/apk` não prova que nenhum outro shell ou gerenciador de pacotes exista em caminhos diferentes. Tampouco substitui testes de integração, análise de CVEs ou smoke tests HTTP. Estes controles serão acrescentados em outras etapas de CI.
+
+---
+
+# 18. Ownership dos artefatos
+
+Melange e apko executam em containers e podem criar arquivos pertencentes ao usuário `root` no bind mount do host.
+
+Para evitar a necessidade de executar manualmente:
+
+```text
+sudo chown
+```
+
+o script de build obtém:
+
+```text
+HOST_UID
+HOST_GID
+```
+
+e corrige o ownership dos artefatos após a geração.
+
+Isso permite que os artefatos continuem pertencendo ao usuário que executou o build no host.
+
+---
+
+# 19. Limpeza dos artefatos anteriores
+
+Como builds antigos podem possuir arquivos pertencentes ao `root`, a limpeza não depende diretamente de `rm` executado pelo usuário do host.
+
+Ela é realizada por um container Wolfi sobre o bind mount.
+
+Isso permite remover com segurança os artefatos gerados anteriormente pelo pipeline.
+
+Arquivos temporários e gerados incluem:
+
+```text
+backend/target/
+backend/packages/
+backend/helpdesk-api.tar
+```
+
+---
+
+# 20. Arquivos que devem ser versionados
+
+A configuração da supply chain deve ficar no repositório:
+
+```text
+backend/Dockerfile
+backend/.dockerignore
+backend/mvnw
+backend/.mvn/
+backend/pom.xml
+backend/src/
+backend/melange.yaml
+backend/apko.yaml
+backend/apko.lock.json
+backend/melange.rsa.pub            # chave pública LOCAL, não segredo
+scripts/build-image.sh
+scripts/validate-image.sh
+docs/docker/container-image-supply-chain.md
+```
+
+O workflow `.github/workflows/container-build.yml` será acrescentado quando criado e validado. Sua existência e execução verde **ainda não foram demonstradas** neste documento.
+
+Atenção: uma chave pública gerada efemeramente pela CI precisa corresponder à chave privada que assinou aquele APK. A chave pública local versionada é apropriada para o fluxo local, mas não deve ser tomada como chave de confiança persistente de todos os builds futuros.
+
+---
+
+# 21. Arquivos que não devem ser versionados
+
+Artefatos de build e informações sensíveis não devem ser enviados ao Git.
+
+Exemplos:
+
+```text
+backend/melange.rsa
+backend/target/
+backend/packages/
+backend/helpdesk-api.tar
+```
+
+A chave privada do Melange é especialmente sensível e deve permanecer fora do repositório.
+
+---
+
+# 22. Controles de supply chain implementados
+
+| Camada | Controle atual |
+|---|---|
+| Base do builder | Wolfi fixado por digest |
+| JDK do builder | versão explícita |
+| Maven | Maven Wrapper |
+| Distribuição Maven | SHA-256 |
+| Contexto Docker | allow-list no `.dockerignore` |
+| Aplicação | empacotada como APK |
+| APK | assinado pelo Melange |
+| SBOM | SPDX gerado no pacote |
+| Runtime | composto com apko |
+| Grafo de pacotes apko | `apko.lock.json` |
+| Runtime user | UID 65532 |
+| Shell | ausente |
+| Package manager | ausente |
+| Entry point | Java direto |
+| Build local | `scripts/build-image.sh` |
+| Validação local | `scripts/validate-image.sh` |
+| CI dedicada | planejada; execução ainda não validada |
+
+---
+
+# 23. Motivo da separação entre Dockerfile e runtime
+
+Anteriormente seria possível utilizar um Dockerfile multi-stage contendo:
+
+```text
+builder
++
+runner
+```
+
+A arquitetura atual separa esses papéis.
+
+Agora:
+
+```text
+Dockerfile
+=
+build da aplicação
+```
+
+e:
+
+```text
+Melange + apko
+=
+empacotamento e runtime
+```
+
+Essa separação permite estudar e controlar de forma independente:
+
+- compilação;
+- empacotamento;
+- assinatura;
+- dependências do runtime;
+- composição da imagem;
+- SBOM;
+- políticas de segurança;
+- reprodutibilidade.
+
+---
+
+# 24. Estado atualmente validado
+
+**Comprovado em execuções locais:**
+
+- builder Wolfi com OpenJDK 21 e Maven Wrapper;
+- checksum configurado da distribuição Maven;
+- geração do JAR Spring Boot;
+- geração do APK assinado via Melange;
+- SBOM SPDX presente no pacote APK;
+- imagem composta com apko e lockfile;
+- `docker load` da imagem OCI;
+- runtime OpenJDK 21 funcional;
+- aplicação iniciando e posteriormente rodando no Compose com serviços de apoio;
+- UID `65532`, entrypoint e comando corretos;
+- ausência dos caminhos `/bin/sh` e `/sbin/apk` nos testes;
+- `scripts/build-image.sh` no modo `regenerate` concluído;
+- `scripts/validate-image.sh` concluído com `Runtime validation passed`.
+
+**Ainda não comprovado:** uma execução verde do workflow dedicado em runner limpo do GitHub Actions, assinatura publicável por identidade estável, verificação Cosign, scanning Trivy e reprodutibilidade byte a byte de todo o pipeline.
+
+---
+
+# 25. Limitações e trabalhos pendentes
+
+## Dependências Maven
+
+O checksum do Maven Wrapper valida o ZIP do Maven, não todas as dependências da aplicação. Precisamos avaliar políticas de atualização e verificação de dependências Maven separadamente.
+
+## Chaves de assinatura
+
+Localmente o Melange usa `backend/melange.rsa` (privada, **nunca versionar**) e `backend/melange.rsa.pub` (pública). A futura CI de validação poderá gerar chaves efêmeras. Para releases, será necessária identidade de assinatura controlada e verificável, com política de rotação e acesso mínimo.
+
+## `--privileged` no Melange
+
+O script local utiliza `docker run --privileged` para permitir Bubblewrap. Isso amplia os privilégios do container no host. Antes de usar o mesmo fluxo em um runner de CI com segredos ou permissões de publicação, avaliar alternativa de execução mais restrita. Inicialmente, CI de validação sem credenciais de deploy.
+
+## Lockfile e APK local
+
+O modo `regenerate` resolve pacotes novamente e pode variar revisões do Wolfi; o APK assinado também pode variar. A CI de validação não deve apresentar esse modo como prova de total imutabilidade ou como aprovação de atualizações de dependências sem revisão.
+
+## Nome e versão do JAR
+
+`backend-0.0.1-SNAPSHOT.jar` e a versão `0.0.1` aparecem explicitamente em etapas diferentes. É desejável derivar a versão do POM ou de uma variável de build.
+
+## Ciclo de execução
+
+Faltam testes de integração automatizados com PostgreSQL, Redis e RabbitMQ, além de um healthcheck/smoke test HTTP do serviço em condições controladas.
+
+## Artefatos
+
+Os SBOMs locais e o tar OCI gerados devem ficar fora do Git. Em CI, os SBOMs poderão ser publicados como artefatos não sensíveis após conferência de conteúdo. A imagem de produção deverá ser identificada e publicada por digest.
+
+---
+
+# 26. Próximo experimento: JRE vs JRE Base
+
+A imagem atual utiliza:
+
+```text
+openjdk-21-jre
+```
+
+O próximo experimento planejado é comparar com:
+
+```text
+openjdk-21-jre-base
+```
+
+A comparação deve avaliar:
+
+- tamanho final;
+- dependências instaladas;
+- compatibilidade com Spring Boot;
+- inicialização da aplicação;
+- bibliotecas ausentes;
+- impacto operacional;
+- superfície de ataque;
+- benefícios reais de redução.
+
+A mudança não deve ser adotada somente com base no tamanho.
+
+Primeiro é necessário comprovar que o runtime reduzido atende completamente às necessidades da aplicação.
+
+---
+
+# 27. Próximas etapas de supply chain e CI
+
+Etapas planejadas, **não concluídas**:
+
+1. Criar `.github/workflows/container-build.yml` para build e validação em runner limpo com `contents: read`.
+2. Gerar chave temporária de teste e garantir que a chave privada não seja versionada nem enviada como artefato.
+3. Executar `build-image.sh` e `validate-image.sh` na CI.
+4. Publicar SBOMs como artefatos de execução e validar que nenhum segredo seja incluído.
+5. Separar processo de atualização de dependências de builds que devem usar dependências aprovadas.
+6. Integrar Trivy e revisar CVEs encontradas.
+7. Integrar Cosign para assinaturas e attestations das imagens de release.
+8. Publicar imagem por digest em registry e vincular SBOM/proveniência ao digest.
+9. Fazer a comparação controlada entre `openjdk-21-jre` e `openjdk-21-jre-base` com os mesmos testes.
+
+Fluxo alvo:
+
+```text
+GitHub Actions
+  ├── testes Java
+  ├── build-image.sh
+  │     ├── Wolfi + Maven
+  │     ├── Melange -> APK
+  │     └── apko -> OCI
+  ├── validate-image.sh
+  ├── SBOM + análise de vulnerabilidades
+  └── release: assinatura Cosign -> registry (futuro)
+```
+
+---
+
+# 28. Objetivo educacional
+
+A arquitetura foi construída de forma incremental para permitir compreender cada etapa da supply chain, em vez de utilizar uma imagem pronta que abstraia todo o processo.
+
+Os principais conceitos praticados até aqui são:
+
+```text
+image digest pinning
+package version pinning
+Maven Wrapper
+checksum verification
+minimal build context
+Wolfi
+Melange
+APK packaging
+package signing
+SBOM
+apko
+lockfiles
+OCI images
+non-root containers
+minimal runtimes
+attack surface reduction
+reproducible builds (objetivo em evolução)
+```
+
+O foco não é apenas produzir uma imagem menor.
+
+O objetivo é construir um pipeline mais compreensível, auditável, reproduzível e seguro, mantendo clareza sobre a função de cada componente.
