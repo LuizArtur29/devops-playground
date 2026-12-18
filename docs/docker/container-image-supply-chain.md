@@ -1,6 +1,6 @@
 # Container Image Supply Chain
 
-> **Status:** implementação local validada; Container Build CI planejada, ainda sem execução comprovada no GitHub Actions.
+> **Status:** implementação local e Container Build CI validadas. A primeira execução bem-sucedida ocorreu no GitHub Actions em 18 de dezembro de 2026.
 
 
 ## Visão geral
@@ -557,7 +557,7 @@ O apko v1.4.6 falhou durante a composição do SBOM SPDX do pacote Wolfi `PQC-ML
 
 Com a nova versão, os modos `existing` e `regenerate` completaram o build e passaram em `scripts/validate-image.sh`. O lockfile gerado permaneceu idêntico ao anterior, com 51 pacotes, incluindo o runtime `openjdk-21-jre=21.0.13.1-r2`. Os SBOMs SPDX 2.3 foram gerados nos dois builds.
 
-Esse resultado demonstra a estabilidade das entradas testadas localmente, incluindo o JAR reutilizado do cache e a mesma chave de assinatura do Melange. A validação em runner limpo com chave efêmera ainda depende da execução do workflow no GitHub Actions.
+Esse resultado demonstra a estabilidade das entradas testadas localmente, incluindo o JAR reutilizado do cache e a mesma chave de assinatura do Melange. A validação com chave efêmera no GitHub Actions está registrada na seção 24.
 
 ---
 
@@ -668,7 +668,7 @@ Ele valida:
 
 O script utiliza `docker create` + `docker export` para verificar caminhos do filesystem sem considerar qualquer falha de `docker run` como prova de ausência. Os containers e arquivos temporários de inspeção são limpos ao final.
 
-**Limite do teste:** a ausência de `/bin/sh` e `/sbin/apk` não prova que nenhum outro shell ou gerenciador de pacotes exista em caminhos diferentes. Tampouco substitui testes de integração, análise de CVEs ou smoke tests HTTP. Estes controles serão acrescentados em outras etapas de CI.
+**Escopo do teste:** a validação verifica os caminhos `/bin/sh` e `/sbin/apk` e as demais propriedades esperadas do runtime. A CI também executa o smoke test HTTP do Actuator e a análise de vulnerabilidades com Trivy.
 
 ---
 
@@ -730,10 +730,11 @@ backend/apko.lock.json
 backend/melange.rsa.pub            # chave pública LOCAL, não segredo
 scripts/build-image.sh
 scripts/validate-image.sh
+.github/workflows/container-build.yml
 docs/docker/container-image-supply-chain.md
 ```
 
-O workflow `.github/workflows/container-build.yml` será acrescentado quando criado e validado. Sua existência e execução verde **ainda não foram demonstradas** neste documento.
+O workflow `.github/workflows/container-build.yml` foi validado no GitHub Actions e reutiliza os scripts locais.
 
 Atenção: uma chave pública gerada efemeramente pela CI precisa corresponder à chave privada que assinou aquele APK. A chave pública local versionada é apropriada para o fluxo local, mas não deve ser tomada como chave de confiança persistente de todos os builds futuros.
 
@@ -776,7 +777,7 @@ A chave privada do Melange é especialmente sensível e deve permanecer fora do 
 | Entry point | Java direto |
 | Build local | `scripts/build-image.sh` |
 | Validação local | `scripts/validate-image.sh` |
-| CI dedicada | planejada; execução ainda não validada |
+| CI dedicada | build, smoke test, Trivy e upload de artefatos validados |
 
 ---
 
@@ -839,7 +840,16 @@ Essa separação permite estudar e controlar de forma independente:
 - `scripts/build-image.sh` no modo `regenerate` concluído;
 - `scripts/validate-image.sh` concluído com `Runtime validation passed`.
 
-**Ainda não comprovado:** uma execução verde do workflow dedicado em runner limpo do GitHub Actions, assinatura publicável por identidade estável, verificação Cosign, scanning Trivy e reprodutibilidade byte a byte de todo o pipeline.
+## Validação no GitHub Actions em 18 de dezembro de 2026
+
+- [PR #34](https://github.com/LuizArtur29/devops-playground/pull/34) para `dev`.
+- [Container Build CI — execução 50360986267](https://github.com/LuizArtur29/devops-playground/actions/runs/50360986267) concluída com sucesso em 2 min 28 s.
+- [PR Validation — execução 50360985935](https://github.com/LuizArtur29/devops-playground/actions/runs/50360985935) com testes Maven e validação de infraestrutura aprovados.
+- A CI gerou uma chave RSA efêmera, construiu a imagem, validou o runtime e obteve `UP` em `/actuator/health`.
+- Os artefatos foram baixados e conferidos. O lockfile local e o da CI registraram os mesmos 51 pacotes e versões. O registro do APK `helpdesk-api` e a chave pública do Melange diferiram entre as execuções.
+- Os dois SBOMs SPDX 2.3 foram gerados e o relatório SARIF do Trivy registrou zero achados nas severidades `HIGH` e `CRITICAL` no momento da análise.
+
+**Ainda não comprovado:** assinatura publicável por identidade estável, verificação Cosign e reprodutibilidade byte a byte de todo o pipeline.
 
 ---
 
@@ -851,7 +861,7 @@ O checksum do Maven Wrapper valida o ZIP do Maven, não todas as dependências d
 
 ## Chaves de assinatura
 
-Localmente o Melange usa `backend/melange.rsa` (privada, **nunca versionar**) e `backend/melange.rsa.pub` (pública). A futura CI de validação poderá gerar chaves efêmeras. Para releases, será necessária identidade de assinatura controlada e verificável, com política de rotação e acesso mínimo.
+Localmente o Melange usa `backend/melange.rsa` (privada, **nunca versionar**) e `backend/melange.rsa.pub` (pública). A CI de validação gera e remove chaves efêmeras a cada execução. Para releases, será necessária identidade de assinatura controlada e verificável, com política de rotação e acesso mínimo.
 
 ## `--privileged` no Melange
 
@@ -867,11 +877,11 @@ O modo `regenerate` resolve pacotes novamente e pode variar revisões do Wolfi; 
 
 ## Ciclo de execução
 
-Faltam testes de integração automatizados com PostgreSQL, Redis e RabbitMQ, além de um healthcheck/smoke test HTTP do serviço em condições controladas.
+A CI executa o smoke test HTTP do serviço com PostgreSQL, Redis e RabbitMQ em Docker Compose. Faltam testes de integração das operações de negócio e dos serviços de apoio.
 
 ## Artefatos
 
-Os SBOMs locais e o tar OCI gerados devem ficar fora do Git. Em CI, os SBOMs poderão ser publicados como artefatos não sensíveis após conferência de conteúdo. A imagem de produção deverá ser identificada e publicada por digest.
+Os SBOMs locais e o tar OCI gerados devem ficar fora do Git. A CI disponibiliza os SBOMs, o lockfile da execução e o relatório SARIF como artefatos com retenção de 14 dias. A imagem de produção deverá ser identificada e publicada por digest.
 
 ---
 
@@ -908,17 +918,18 @@ Primeiro é necessário comprovar que o runtime reduzido atende completamente à
 
 # 27. Próximas etapas de supply chain e CI
 
-Etapas planejadas, **não concluídas**:
+Etapas da supply chain:
 
-1. Criar `.github/workflows/container-build.yml` para build e validação em runner limpo com `contents: read`.
-2. Gerar chave temporária de teste e garantir que a chave privada não seja versionada nem enviada como artefato.
-3. Executar `build-image.sh` e `validate-image.sh` na CI.
-4. Publicar SBOMs como artefatos de execução e validar que nenhum segredo seja incluído.
-5. Separar processo de atualização de dependências de builds que devem usar dependências aprovadas.
-6. Integrar Trivy e revisar CVEs encontradas.
-7. Integrar Cosign para assinaturas e attestations das imagens de release.
-8. Publicar imagem por digest em registry e vincular SBOM/proveniência ao digest.
-9. Fazer a comparação controlada entre `openjdk-21-jre` e `openjdk-21-jre-base` com os mesmos testes.
+- [x] Criar `.github/workflows/container-build.yml` para build e validação em runner limpo com `contents: read`.
+- [x] Gerar chave temporária de teste e excluir a chave privada dos arquivos versionados e artefatos publicados.
+- [x] Executar `build-image.sh` e `validate-image.sh` na CI.
+- [x] Publicar e conferir os artefatos de SBOM e lockfile.
+- [x] Integrar Trivy e coletar o relatório SARIF de baseline.
+- [ ] Separar processo de atualização de dependências de builds que devem usar dependências aprovadas.
+- [ ] Revisar resultados do Trivy e definir uma política de severidade para o security gate.
+- [ ] Integrar Cosign para assinaturas e attestations das imagens de release.
+- [ ] Publicar imagem por digest em registry e vincular SBOM/proveniência ao digest.
+- [ ] Fazer a comparação controlada entre `openjdk-21-jre` e `openjdk-21-jre-base` com os mesmos testes.
 
 Fluxo alvo:
 
