@@ -1,24 +1,177 @@
-# IntelliJ IDEA
-.idea/
-*.iml
+# ============================================================
+# DevOps Playground - Git Allow List
+# Strategy: Deny by default
+# ============================================================
 
-# Java / Maven
+# Ignore everything by default
+/*
+
+# ============================================================
+# Git configuration and project metadata
+# ============================================================
+
+!/.gitignore
+!/.gitattributes
+!/.editorconfig
+!/.markdownlint-cli2.yaml
+!/README.md
+!/LICENSE
+!/Makefile
+
+# ============================================================
+# Backend - Spring Boot / Maven
+# ============================================================
+
+!/backend/
+/backend/**
+
+# Build configuration
+!/backend/Dockerfile
+!/backend/.dockerignore
+!/backend/.gitattributes
+!/backend/pom.xml
+
+# Maven Wrapper
+!/backend/.mvn/
+/backend/.mvn/**
+
+!/backend/.mvn/wrapper/
+!/backend/.mvn/wrapper/maven-wrapper.properties
+
+/backend/.mvn/wrapper/maven-wrapper.jar
+
+# Application source code
+!/backend/src/
+!/backend/src/**
+
+# Wolfi / Melange / apko
+!/backend/melange.yaml
+!/backend/melange.rsa.pub
+!/backend/apko.yaml
+!/backend/apko.lock.json
+
+# Explicitly exclude private signing keys
+/backend/*.rsa
+/backend/*.key
+/backend/*.pem
+
+# Build outputs
+/backend/target/
+/backend/packages/
+/backend/helpdesk-api.tar
+/backend/sbom-*.spdx.json
+
+# ============================================================
+# Docker Compose
+# ============================================================
+
+!/docker-compose.yml
+!/docker-compose.yaml
+!/compose.yml
+!/compose.yaml
+
+# ============================================================
+# Infrastructure
+# ============================================================
+
+!/infra/
+!/infra/**
+
+# Terraform generated files and state
+/infra/**/.terraform/
+/infra/**/*.tfstate
+/infra/**/*.tfstate.*
+/infra/**/*.tfvars
+/infra/**/*.tfvars.json
+/infra/**/*.tfplan
+/infra/**/.terraform.tfstate.lock.info
+/infra/**/crash.log
+/infra/**/crash.*.log
+/infra/**/override.tf
+/infra/**/*_override.tf
+/infra/**/override.tf.json
+/infra/**/*_override.tf.json
+
+# Terraform lockfiles are allowed
+!/infra/**/.terraform.lock.hcl
+
+# Infrastructure local secrets
+/infra/**/.env
+/infra/**/.env.*
+/infra/**/*.pem
+/infra/**/*.key
+/infra/**/*.p12
+/infra/**/*.pfx
+/infra/**/certbot/conf/
+/infra/**/certbot/www/
+
+# ============================================================
+# GitHub Actions
+# ============================================================
+
+!/.github/
+/.github/**
+
+!/.github/workflows/
+!/.github/workflows/**
+
+# ============================================================
+# Automation scripts
+# ============================================================
+
+!/scripts/
+/scripts/**
+!/scripts/**/
+
+# Only allow scripts and support files
+!/scripts/**/*.sh
+!/scripts/**/*.py
+!/scripts/**/*.yaml
+!/scripts/**/*.yml
+!/scripts/**/*.json
+
+# ============================================================
+# Documentation
+# ============================================================
+
+!/docs/
+!/docs/**
+
+# ============================================================
+# Ignore sensitive and temporary files in allowed directories
+# ============================================================
+
+**/.env
+**/.env.*
+!**/.env.example
+
+**/node_modules/
 **/target/
+**/build/
+**/dist/
+**/.gradle/
+**/.idea/
+**/.vscode/
+**/*.iml
+**/__pycache__/
+**/.pytest_cache/
+**/.mypy_cache/
+**/.DS_Store
+**/Thumbs.db
 
-# Terraform
-**/.terraform/
-*.tfstate
-*.tfstate.*
-*.tfvars
-*.tfvars.json
-crash.log
-crash.*.log
+**/*.log
+**/*.tmp
+**/*.bak
+**/*.swp
+**/*~
 
-# Environment files
-.env
-.env.*
-!.env.example
+# Local keys and credentials
+**/id_rsa
+**/id_ed25519
+**/*.rsa
+**/*.pem
+**/*.p12
+**/*.pfx
+**/*.key
 
-# Operating system
-.DS_Store
-Thumbs.db
+# Keep source and public key files explicitly allowed above

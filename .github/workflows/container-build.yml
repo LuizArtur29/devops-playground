@@ -1,0 +1,184 @@
+name: Container Build CI
+
+on:
+  push:
+    branches:
+      - dev
+      - main
+
+  pull_request:
+    branches:
+      - dev
+      - main
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: container-build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  container-build:
+    name: Build and Validate Wolfi Image
+    runs-on: ubuntu-24.04
+
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate required tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker version
+          docker compose version
+          openssl version
+          bash --version
+          curl --version
+          jq --version
+
+      - name: Validate script syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sh -n scripts/build-image.sh
+          bash -n scripts/validate-image.sh
+          test -x scripts/build-image.sh
+          test -x scripts/validate-image.sh
+
+      - name: Generate ephemeral Melange signing key
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test ! -e backend/melange.rsa
+          rm -f backend/melange.rsa.pub
+
+          docker run --rm \
+            -v "$PWD/backend:/work" \
+            -w /work \
+            cgr.dev/chainguard/melange@sha256:3285b57ff3d6f241993f181c1cb154a590ec3ade8c3f6d987686b42693d27afe \
+            keygen
+
+          sudo chown "$(id -u):$(id -g)" \
+            backend/melange.rsa backend/melange.rsa.pub
+          chmod 600 backend/melange.rsa
+
+      - name: Build Wolfi OCI image
+        shell: bash
+        env:
+          APKO_LOCK_MODE: regenerate
+        run: |
+          set -euo pipefail
+          ./scripts/build-image.sh
+
+      - name: Validate runtime image
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/validate-image.sh helpdesk-api:wolfi-amd64
+
+      - name: Inspect image metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          docker image inspect helpdesk-api:wolfi-amd64 \
+            --format 'Image={{.Id}} Size={{.Size}} User={{.Config.User}}'
+
+      - name: Collect SBOM artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p ci-artifacts/sbom
+
+          cp backend/sbom-index.spdx.json \
+            backend/sbom-x86_64.spdx.json \
+            ci-artifacts/sbom/
+
+          cp backend/apko.lock.json \
+            ci-artifacts/apko.lock.json
+
+          for sbom in ci-artifacts/sbom/*.spdx.json; do
+            jq -e '.spdxVersion | startswith("SPDX-")' "$sbom"
+          done
+
+          jq -e '.contents.packages | length > 0' ci-artifacts/apko.lock.json
+
+      - name: Upload supply chain artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: wolfi-supply-chain-${{ github.run_id }}
+          path: ci-artifacts/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Start integration environment
+        run: docker compose up -d --no-build
+
+      - name: Smoke test Help Desk API
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for attempt in {1..30}; do
+            if curl -fsS --max-time 5 http://localhost:8080/actuator/health |
+              jq -e '.status == "UP"'; then
+              echo "Application is healthy"
+              exit 0
+            fi
+
+            echo "Waiting for application: attempt $attempt/30"
+            sleep 4
+          done
+
+          exit 1
+
+      - name: Show integration logs on failure
+        if: failure()
+        run: docker compose logs --no-color
+
+      - name: Stop integration environment
+        if: always()
+        run: docker compose down -v --remove-orphans
+
+      - name: Scan Wolfi image with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: helpdesk-api:wolfi-amd64
+          scanners: vuln
+          vuln-type: os,library
+          severity: HIGH,CRITICAL
+          limit-severities-for-sarif: true
+          ignore-unfixed: false
+          format: sarif
+          output: trivy-results.sarif
+          exit-code: '0'
+          version: v0.74.0
+
+      - name: Upload Trivy report
+        if: ${{ !cancelled() && hashFiles('trivy-results.sarif') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-report
+          path: trivy-results.sarif
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Remove ephemeral signing keys
+        if: always()
+        shell: bash
+        run: |
+          sudo rm -f \
+            backend/melange.rsa \
+            backend/melange.rsa.pub

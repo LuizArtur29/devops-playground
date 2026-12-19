@@ -1,0 +1,25 @@
+package:
+  name: helpdesk-api
+  version: 0.0.1
+  epoch: 0
+  description: Help Desk API
+  target-architecture:
+    - x86_64
+  copyright:
+    - license: MIT
+
+environment:
+  contents:
+    keyring:
+      - https://packages.wolfi.dev/os/wolfi-signing.rsa.pub
+    repositories:
+      - https://packages.wolfi.dev/os
+    packages:
+      - busybox
+
+pipeline:
+  - name: Package application
+    runs: |
+      mkdir -p "${{targets.destdir}}/app"
+      cp target/backend-0.0.1-SNAPSHOT.jar \
+        "${{targets.destdir}}/app/app.jar"
