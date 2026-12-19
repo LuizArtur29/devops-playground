@@ -883,6 +883,14 @@ A CI executa o smoke test HTTP do serviço com PostgreSQL, Redis e RabbitMQ em D
 
 Os SBOMs locais e o tar OCI gerados devem ficar fora do Git. A CI disponibiliza os SBOMs, o lockfile da execução e o relatório SARIF como artefatos com retenção de 14 dias. A imagem de produção deverá ser identificada e publicada por digest.
 
+## Publicação da imagem de desenvolvimento no GHCR
+
+Em pushes para `dev`, o workflow transfere o mesmo arquivo OCI validado para o job de publicação, acompanhado do SHA-256 do arquivo e do ID da imagem. O artefato de transferência tem retenção de sete dias.
+
+O job de publicação verifica o checksum e o ID antes de autenticar no GHCR com o `GITHUB_TOKEN` e a permissão `packages: write`. A imagem recebe uma tag que identifica o commit, a execução e sua tentativa, no formato `sha-<commit>-run-<run-id>-<attempt>`. O digest retornado pelo registro é disponibilizado como saída do job e como artefato de metadados.
+
+Um job independente utiliza apenas `contents: read` e `packages: read` para buscar a imagem pelo digest em um novo runner. Ele confere o ID da imagem e executa `scripts/validate-image.sh`. Pull requests executam a validação da construção, enquanto a publicação de desenvolvimento ocorre no evento de push para `dev`.
+
 ---
 
 # 26. Próximo experimento: JRE vs JRE Base
@@ -928,7 +936,8 @@ Etapas da supply chain:
 - [ ] Separar processo de atualização de dependências de builds que devem usar dependências aprovadas.
 - [ ] Revisar resultados do Trivy e definir uma política de severidade para o security gate.
 - [ ] Integrar Cosign para assinaturas e attestations das imagens de release.
-- [ ] Publicar imagem por digest em registry e vincular SBOM/proveniência ao digest.
+- [x] Implementar a publicação da imagem OCI validada no GHCR e a verificação por digest em um runner independente.
+- [ ] Vincular SBOM e proveniência ao digest publicado.
 - [ ] Fazer a comparação controlada entre `openjdk-21-jre` e `openjdk-21-jre-base` com os mesmos testes.
 
 Fluxo alvo:
@@ -942,7 +951,8 @@ GitHub Actions
   │     └── apko -> OCI
   ├── validate-image.sh
   ├── SBOM + análise de vulnerabilidades
-  └── release: assinatura Cosign -> registry (futuro)
+  ├── push em dev: OCI validada -> GHCR -> pull por digest
+  └── release: assinatura Cosign e attestations (futuro)
 ```
 
 ---
