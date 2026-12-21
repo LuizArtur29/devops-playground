@@ -849,7 +849,7 @@ Essa separação permite estudar e controlar de forma independente:
 - Os artefatos foram baixados e conferidos. O lockfile local e o da CI registraram os mesmos 51 pacotes e versões. O registro do APK `helpdesk-api` e a chave pública do Melange diferiram entre as execuções.
 - Os dois SBOMs SPDX 2.3 foram gerados e o relatório SARIF do Trivy registrou zero achados nas severidades `HIGH` e `CRITICAL` no momento da análise.
 
-**Ainda não comprovado:** assinatura publicável por identidade estável, verificação Cosign e reprodutibilidade byte a byte de todo o pipeline.
+Naquela execução, a assinatura por identidade com Cosign e a reprodutibilidade byte a byte de todo o pipeline ainda estavam pendentes.
 
 ---
 
@@ -861,7 +861,7 @@ O checksum do Maven Wrapper valida o ZIP do Maven, não todas as dependências d
 
 ## Chaves de assinatura
 
-Localmente o Melange usa `backend/melange.rsa` (privada, **nunca versionar**) e `backend/melange.rsa.pub` (pública). A CI de validação gera e remove chaves efêmeras a cada execução. Para releases, será necessária identidade de assinatura controlada e verificável, com política de rotação e acesso mínimo.
+Localmente o Melange usa `backend/melange.rsa` (privada, **nunca versionar**) e `backend/melange.rsa.pub` (pública). A CI de validação gera e remove chaves efêmeras a cada execução. O Cosign utiliza a identidade OIDC do workflow para assinar os artefatos OCI de desenvolvimento. A política de identidade dos pacotes APK de release ainda precisa ser definida.
 
 ## `--privileged` no Melange
 
@@ -885,11 +885,75 @@ Os SBOMs locais e o tar OCI gerados devem ficar fora do Git. A CI disponibiliza 
 
 ## Publicação da imagem de desenvolvimento no GHCR
 
-Em pushes para `dev`, o workflow transfere o mesmo arquivo OCI validado para o job de publicação, acompanhado do SHA-256 do arquivo e do ID da imagem. O artefato de transferência tem retenção de sete dias.
+Em pushes para `dev`, o workflow transfere o mesmo arquivo OCI validado para os jobs de assinatura e publicação, acompanhado do SHA-256 do arquivo e do ID da imagem. O artefato de transferência tem retenção de sete dias.
 
-O job de publicação verifica o checksum e o ID antes de autenticar no GHCR com o `GITHUB_TOKEN` e a permissão `packages: write`. A imagem recebe uma tag que identifica o commit, a execução e sua tentativa, no formato `sha-<commit>-run-<run-id>-<attempt>`. O digest retornado pelo registro é disponibilizado como saída do job e como artefato de metadados.
+O job de publicação verifica a assinatura, o checksum e o ID antes de autenticar no GHCR com o `GITHUB_TOKEN` e a permissão `packages: write`. A imagem recebe uma tag que identifica o commit, a execução e sua tentativa, no formato `sha-<commit>-run-<run-id>-<attempt>`. O digest retornado pelo registro é disponibilizado como saída do job e como artefato de metadados.
 
-Um job independente utiliza apenas `contents: read` e `packages: read` para buscar a imagem pelo digest em um novo runner. Ele confere o ID da imagem e executa `scripts/validate-image.sh`. Pull requests executam a validação da construção, enquanto a publicação de desenvolvimento ocorre no evento de push para `dev`.
+Um job independente utiliza apenas `contents: read` e `packages: read` para verificar a assinatura da imagem no GHCR e buscá-la pelo digest em um novo runner. Ele confere o ID da imagem e executa `scripts/validate-image.sh`. Pull requests executam a validação da construção, enquanto a publicação e as assinaturas de desenvolvimento ocorrem no evento de push para `dev`.
+
+## Assinaturas keyless com Cosign e Sigstore
+
+O pipeline usa o instalador oficial do Cosign v4.1.4, fixado por SHA de commit, que instala o Cosign v3.1.5. Existem duas assinaturas em pontos diferentes do fluxo. A primeira protege os bytes do arquivo OCI durante a transferência entre jobs. A segunda vincula a identidade do workflow ao digest disponibilizado pelo GHCR.
+
+```mermaid
+flowchart TD
+    Build[Build e validação] --> Archive[Arquivo OCI + checksum + ID]
+    Archive --> SignArchive[Cosign sign-blob]
+    SignArchive --> VerifyArchive[Cosign verify-blob]
+    VerifyArchive --> Publish[Publicação no GHCR]
+    Publish --> Digest[Referência por digest]
+    Digest --> SignImage[Cosign sign]
+    SignImage --> VerifyImage[Cosign verify]
+    VerifyImage --> Pull[Pull por digest e validação do runtime]
+```
+
+Os jobs de assinatura usam `id-token: write` para obter um token OIDC do GitHub. O Fulcio emite um certificado temporário vinculado à identidade do workflow, e o Sigstore registra a assinatura no log de transparência Rekor. O certificado, a assinatura e a prova de inclusão são disponibilizados nos bundles Sigstore. Nenhuma chave privada permanente do Cosign é configurada.
+
+| Job | Permissões | Verificação ou saída |
+|---|---|---|
+| `container-build` | `contents: read` | OCI, SHA-256, ID e validações de build |
+| `sign-archive` | `id-token: write` | Bundle da assinatura do arquivo OCI |
+| `publish-image` | `packages: write` | Verificação da assinatura do arquivo, checksum e ID antes do push |
+| `sign-image` | `packages: write`, `id-token: write` | Assinatura do digest publicado no GHCR e bundle |
+| `verify-published-image` | `contents: read`, `packages: read` | Verificação da assinatura no registry, pull por digest e runtime |
+
+### Política de identidade
+
+Os verificadores exigem a identidade exata do workflow e o emissor OIDC do GitHub:
+
+```text
+Identidade: https://github.com/LuizArtur29/devops-playground/.github/workflows/container-build.yml@refs/heads/dev
+Emissor:    https://token.actions.githubusercontent.com
+```
+
+No job de publicação, uma falha de `cosign verify-blob` bloqueia o push. O job também testa a rejeição de uma identidade `refs/heads/main` e de um arquivo com conteúdo substituído. Após a publicação, outro runner verifica a assinatura pelo digest e testa a rejeição da identidade incorreta antes de baixar a imagem.
+
+### Comandos de verificação
+
+Para verificar o arquivo OCI com seu bundle baixado dos artefatos da CI:
+
+```bash
+cosign verify-blob \
+  --bundle archive.sigstore.json \
+  --certificate-identity 'https://github.com/LuizArtur29/devops-playground/.github/workflows/container-build.yml@refs/heads/dev' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+  helpdesk-api.tar
+```
+
+Para verificar a assinatura no GHCR, use a referência completa disponibilizada em `image-reference.txt` e, caso necessário, autentique-se no registry com acesso de leitura ao pacote:
+
+```bash
+cosign verify \
+  --certificate-identity 'https://github.com/LuizArtur29/devops-playground/.github/workflows/container-build.yml@refs/heads/dev' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+  "$(cat image-reference.txt)"
+```
+
+Os artefatos `cosign-archive-signature-<run-id>` e `cosign-image-signature-<run-id>` contêm os bundles de assinatura. O artefato `cosign-verification-<run-id>` contém o resultado JSON da verificação independente da imagem. A retenção desses artefatos é de 14 dias.
+
+O fluxo usa os serviços públicos do Sigstore. Os registros de transparência incluem os metadados públicos da identidade e da assinatura. A verificação exige a correspondência do certificado, da identidade e da prova do log. Attestations de SBOM e proveniência constituem experimentos posteriores.
+
+Referências: [Sigstore CI Quickstart](https://docs.sigstore.dev/quickstart/quickstart-ci/), [Signing Blobs](https://docs.sigstore.dev/cosign/signing/signing_with_blobs/) e [Signing Containers](https://docs.sigstore.dev/cosign/signing/signing_with_containers/).
 
 ---
 
@@ -935,7 +999,8 @@ Etapas da supply chain:
 - [x] Integrar Trivy e coletar o relatório SARIF de baseline.
 - [ ] Separar processo de atualização de dependências de builds que devem usar dependências aprovadas.
 - [ ] Revisar resultados do Trivy e definir uma política de severidade para o security gate.
-- [ ] Integrar Cosign para assinaturas e attestations das imagens de release.
+- [x] Implementar assinaturas keyless Cosign do arquivo OCI antes da publicação e da imagem no GHCR com verificação da identidade do workflow.
+- [ ] Integrar attestations às imagens de release.
 - [x] Implementar a publicação da imagem OCI validada no GHCR e a verificação por digest em um runner independente.
 - [ ] Vincular SBOM e proveniência ao digest publicado.
 - [ ] Fazer a comparação controlada entre `openjdk-21-jre` e `openjdk-21-jre-base` com os mesmos testes.
@@ -951,8 +1016,9 @@ GitHub Actions
   │     └── apko -> OCI
   ├── validate-image.sh
   ├── SBOM + análise de vulnerabilidades
-  ├── push em dev: OCI validada -> GHCR -> pull por digest
-  └── release: assinatura Cosign e attestations (futuro)
+  ├── push em dev: OCI validada -> assinatura do arquivo -> verificação do arquivo
+  │     -> GHCR -> assinatura do digest -> verificação da imagem -> pull por digest
+  └── release: attestations e política de promoção (futuro)
 ```
 
 ---
