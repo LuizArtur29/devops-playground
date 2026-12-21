@@ -957,6 +957,33 @@ O fluxo usa os serviços públicos do Sigstore. Os registros de transparência i
 
 Referências: [Sigstore CI Quickstart](https://docs.sigstore.dev/quickstart/quickstart-ci/), [Signing Blobs](https://docs.sigstore.dev/cosign/signing/signing_with_blobs/) e [Signing Containers](https://docs.sigstore.dev/cosign/signing/signing_with_containers/).
 
+### Validação no GitHub Actions em 21 de dezembro de 2026
+
+As [PRs #36](https://github.com/LuizArtur29/devops-playground/pull/36) e [#37](https://github.com/LuizArtur29/devops-playground/pull/37) registram a implantação e a correção da configuração de assinatura. A primeira [execução](https://github.com/LuizArtur29/devops-playground/actions/runs/50810027240) foi interrompida na assinatura do arquivo, antes da publicação. A [execução 50811322574](https://github.com/LuizArtur29/devops-playground/actions/runs/50811322574) concluiu todos os cinco jobs.
+
+| Controle | Resultado observado |
+|---|---|
+| Assinatura do arquivo OCI e verificação antes do push | Aprovadas |
+| Certificado de workflow da branch `main` | Identidade rejeitada pelo Cosign |
+| Arquivo com conteúdo substituído | Assinatura inválida, rejeitada pelo Cosign |
+| Assinatura e verificação independente do digest no GHCR | Aprovadas |
+| Pull por digest e `validate-image.sh` | Aprovados |
+
+O digest confirmado na execução foi:
+
+```text
+ghcr.io/luizartur29/devops-playground/helpdesk-api@sha256:80ce1e0d7dbc850d0b641b7e1a06ce40a56ba369b7724abcf18b18292b46765b
+```
+
+Os dois bundles foram baixados e inspecionados. Os certificados emitidos pelo Fulcio tinham validade de dez minutos, com a URI esperada do workflow no SAN. Cada bundle continha prova de inclusão no Rekor e um timestamp RFC 3161.
+
+| Bundle | Índice do registro Rekor | Tipo de registro |
+|---|---:|---|
+| `archive.sigstore.json` | 4528040137 | `hashedrekord` |
+| `image.sigstore.json` | 4528044515 | `dsse` |
+
+O relatório `cosign-verification.json` registrou a verificação bem-sucedida do mesmo digest publicado. Os bundles e metadados da execução podem ser consultados nos artefatos da página do workflow durante seu período de retenção.
+
 ---
 
 # 26. Próximo experimento: JRE vs JRE Base
