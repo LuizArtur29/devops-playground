@@ -17,8 +17,8 @@ permissions:
   contents: read
 
 env:
-  COSIGN_CERTIFICATE_IDENTITY: https://github.com/LuizArtur29/devops-playground/.github/workflows/container-build.yml@refs/heads/dev
-  COSIGN_OIDC_ISSUER: https://token.actions.githubusercontent.com
+  EXPECTED_SIGNER_IDENTITY: https://github.com/LuizArtur29/devops-playground/.github/workflows/container-build.yml@refs/heads/dev
+  EXPECTED_SIGNER_ISSUER: https://token.actions.githubusercontent.com
 
 concurrency:
   group: container-build-${{ github.workflow }}-${{ github.ref }}
@@ -289,8 +289,8 @@ jobs:
 
           cosign verify-blob \
             --bundle archive.sigstore.json \
-            --certificate-identity "$COSIGN_CERTIFICATE_IDENTITY" \
-            --certificate-oidc-issuer "$COSIGN_OIDC_ISSUER" \
+            --certificate-identity "$EXPECTED_SIGNER_IDENTITY" \
+            --certificate-oidc-issuer "$EXPECTED_SIGNER_ISSUER" \
             helpdesk-api.tar
 
       - name: Reject an unexpected archive signer
@@ -299,11 +299,11 @@ jobs:
         run: |
           set -euo pipefail
 
-          unexpected_identity="${COSIGN_CERTIFICATE_IDENTITY%/dev}/main"
+          unexpected_identity="${EXPECTED_SIGNER_IDENTITY%/dev}/main"
           if cosign verify-blob \
             --bundle archive.sigstore.json \
             --certificate-identity "$unexpected_identity" \
-            --certificate-oidc-issuer "$COSIGN_OIDC_ISSUER" \
+            --certificate-oidc-issuer "$EXPECTED_SIGNER_ISSUER" \
             helpdesk-api.tar; then
             echo "Archive signature unexpectedly accepted an untrusted identity" >&2
             exit 1
@@ -320,8 +320,8 @@ jobs:
           printf 'modified archive contents\n' > "$RUNNER_TEMP/modified-archive.tar"
           if cosign verify-blob \
             --bundle archive.sigstore.json \
-            --certificate-identity "$COSIGN_CERTIFICATE_IDENTITY" \
-            --certificate-oidc-issuer "$COSIGN_OIDC_ISSUER" \
+            --certificate-identity "$EXPECTED_SIGNER_IDENTITY" \
+            --certificate-oidc-issuer "$EXPECTED_SIGNER_ISSUER" \
             "$RUNNER_TEMP/modified-archive.tar"; then
             echo "Archive signature unexpectedly accepted modified content" >&2
             exit 1
@@ -457,8 +457,8 @@ jobs:
           set -euo pipefail
 
           cosign verify \
-            --certificate-identity "$COSIGN_CERTIFICATE_IDENTITY" \
-            --certificate-oidc-issuer "$COSIGN_OIDC_ISSUER" \
+            --certificate-identity "$EXPECTED_SIGNER_IDENTITY" \
+            --certificate-oidc-issuer "$EXPECTED_SIGNER_ISSUER" \
             --output json \
             "$IMAGE_REFERENCE" | tee cosign-verification.json
 
@@ -469,10 +469,10 @@ jobs:
         run: |
           set -euo pipefail
 
-          unexpected_identity="${COSIGN_CERTIFICATE_IDENTITY%/dev}/main"
+          unexpected_identity="${EXPECTED_SIGNER_IDENTITY%/dev}/main"
           if cosign verify \
             --certificate-identity "$unexpected_identity" \
-            --certificate-oidc-issuer "$COSIGN_OIDC_ISSUER" \
+            --certificate-oidc-issuer "$EXPECTED_SIGNER_ISSUER" \
             "$IMAGE_REFERENCE"; then
             echo "Image signature unexpectedly accepted an untrusted identity" >&2
             exit 1
