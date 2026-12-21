@@ -16,6 +16,10 @@ on:
 permissions:
   contents: read
 
+env:
+  COSIGN_CERTIFICATE_IDENTITY: https://github.com/LuizArtur29/devops-playground/.github/workflows/container-build.yml@refs/heads/dev
+  COSIGN_OIDC_ISSUER: https://token.actions.githubusercontent.com
+
 concurrency:
   group: container-build-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -210,9 +214,48 @@ jobs:
             backend/melange.rsa \
             backend/melange.rsa.pub
 
+  sign-archive:
+    name: Sign validated OCI archive
+    needs: container-build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download validated OCI image
+        uses: actions/download-artifact@v4
+        with:
+          name: validated-wolfi-image-${{ github.run_id }}
+          path: validated-image
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4 (Cosign v3.1.5)
+
+      - name: Sign OCI archive with GitHub OIDC
+        working-directory: validated-image
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sha256sum --check helpdesk-api.tar.sha256
+          cosign sign-blob --yes \
+            --bundle archive.sigstore.json \
+            helpdesk-api.tar
+
+      - name: Upload OCI archive signature bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: cosign-archive-signature-${{ github.run_id }}
+          path: validated-image/archive.sigstore.json
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
   publish-image:
     name: Publish validated image to GHCR
-    needs: container-build
+    needs: sign-archive
     if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -228,6 +271,63 @@ jobs:
         with:
           name: validated-wolfi-image-${{ github.run_id }}
           path: validated-image
+
+      - name: Download OCI archive signature bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: cosign-archive-signature-${{ github.run_id }}
+          path: validated-image
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4 (Cosign v3.1.5)
+
+      - name: Verify archive signature before publication
+        working-directory: validated-image
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cosign verify-blob \
+            --bundle archive.sigstore.json \
+            --certificate-identity "$COSIGN_CERTIFICATE_IDENTITY" \
+            --certificate-oidc-issuer "$COSIGN_OIDC_ISSUER" \
+            helpdesk-api.tar
+
+      - name: Reject an unexpected archive signer
+        working-directory: validated-image
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          unexpected_identity="${COSIGN_CERTIFICATE_IDENTITY%/dev}/main"
+          if cosign verify-blob \
+            --bundle archive.sigstore.json \
+            --certificate-identity "$unexpected_identity" \
+            --certificate-oidc-issuer "$COSIGN_OIDC_ISSUER" \
+            helpdesk-api.tar; then
+            echo "Archive signature unexpectedly accepted an untrusted identity" >&2
+            exit 1
+          fi
+
+          echo "Unexpected archive signer rejected as expected"
+
+      - name: Reject modified archive contents
+        working-directory: validated-image
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          printf 'modified archive contents\n' > "$RUNNER_TEMP/modified-archive.tar"
+          if cosign verify-blob \
+            --bundle archive.sigstore.json \
+            --certificate-identity "$COSIGN_CERTIFICATE_IDENTITY" \
+            --certificate-oidc-issuer "$COSIGN_OIDC_ISSUER" \
+            "$RUNNER_TEMP/modified-archive.tar"; then
+            echo "Archive signature unexpectedly accepted modified content" >&2
+            exit 1
+          fi
+
+          echo "Modified archive contents rejected as expected"
 
       - name: Verify and load OCI image
         working-directory: validated-image
@@ -284,9 +384,49 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  verify-published-image:
-    name: Verify published image by digest
+  sign-image:
+    name: Sign published OCI image
     needs: publish-image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      packages: write
+      id-token: write
+
+    steps:
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4 (Cosign v3.1.5)
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Sign the published image by digest
+        shell: bash
+        env:
+          IMAGE_REFERENCE: ${{ needs.publish-image.outputs.image-reference }}
+        run: |
+          set -euo pipefail
+
+          cosign sign --yes \
+            --bundle image.sigstore.json \
+            "$IMAGE_REFERENCE"
+
+      - name: Upload image signature bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: cosign-image-signature-${{ github.run_id }}
+          path: image.sigstore.json
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+  verify-published-image:
+    name: Verify published image signature and runtime
+    needs: [publish-image, sign-image]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -306,6 +446,40 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4 (Cosign v3.1.5)
+
+      - name: Verify published image signature
+        shell: bash
+        env:
+          IMAGE_REFERENCE: ${{ needs.publish-image.outputs.image-reference }}
+        run: |
+          set -euo pipefail
+
+          cosign verify \
+            --certificate-identity "$COSIGN_CERTIFICATE_IDENTITY" \
+            --certificate-oidc-issuer "$COSIGN_OIDC_ISSUER" \
+            --output json \
+            "$IMAGE_REFERENCE" | tee cosign-verification.json
+
+      - name: Reject an unexpected image signer
+        shell: bash
+        env:
+          IMAGE_REFERENCE: ${{ needs.publish-image.outputs.image-reference }}
+        run: |
+          set -euo pipefail
+
+          unexpected_identity="${COSIGN_CERTIFICATE_IDENTITY%/dev}/main"
+          if cosign verify \
+            --certificate-identity "$unexpected_identity" \
+            --certificate-oidc-issuer "$COSIGN_OIDC_ISSUER" \
+            "$IMAGE_REFERENCE"; then
+            echo "Image signature unexpectedly accepted an untrusted identity" >&2
+            exit 1
+          fi
+
+          echo "Unexpected image signer rejected as expected"
+
       - name: Pull and validate published image
         shell: bash
         env:
@@ -318,3 +492,12 @@ jobs:
           test "$(docker image inspect "$IMAGE_REFERENCE" --format '{{.Id}}')" = \
             "$EXPECTED_IMAGE_ID"
           ./scripts/validate-image.sh "$IMAGE_REFERENCE"
+
+      - name: Upload image verification report
+        uses: actions/upload-artifact@v4
+        with:
+          name: cosign-verification-${{ github.run_id }}
+          path: cosign-verification.json
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
