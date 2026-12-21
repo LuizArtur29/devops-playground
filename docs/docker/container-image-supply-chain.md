@@ -926,6 +926,8 @@ Identidade: https://github.com/LuizArtur29/devops-playground/.github/workflows/c
 Emissor:    https://token.actions.githubusercontent.com
 ```
 
+O workflow usa `EXPECTED_SIGNER_IDENTITY` e `EXPECTED_SIGNER_ISSUER` para declarar essa política. A variável `COSIGN_OIDC_ISSUER` é reservada pelo Cosign para configurar o serviço de identidade. A primeira execução de assinatura falhou ao definir esse nome junto à configuração padrão de assinatura, interrompendo o pipeline antes da publicação. Os verificadores agora recebem a identidade e o emissor esperados diretamente pelos argumentos de verificação.
+
 No job de publicação, uma falha de `cosign verify-blob` bloqueia o push. O job também testa a rejeição de uma identidade `refs/heads/main` e de um arquivo com conteúdo substituído. Após a publicação, outro runner verifica a assinatura pelo digest e testa a rejeição da identidade incorreta antes de baixar a imagem.
 
 ### Comandos de verificação
