@@ -953,7 +953,7 @@ cosign verify \
 
 Os artefatos `cosign-archive-signature-<run-id>` e `cosign-image-signature-<run-id>` contêm os bundles de assinatura. O artefato `cosign-verification-<run-id>` contém o resultado JSON da verificação independente da imagem. A retenção desses artefatos é de 14 dias.
 
-O fluxo usa os serviços públicos do Sigstore. Os registros de transparência incluem os metadados públicos da identidade e da assinatura. A verificação exige a correspondência do certificado, da identidade e da prova do log. Attestations de SBOM e proveniência constituem experimentos posteriores.
+O fluxo usa os serviços públicos do Sigstore. Os registros de transparência incluem os metadados públicos da identidade e da assinatura. A verificação exige a correspondência do certificado, da identidade e da prova do log.
 
 Referências: [Sigstore CI Quickstart](https://docs.sigstore.dev/quickstart/quickstart-ci/), [Signing Blobs](https://docs.sigstore.dev/cosign/signing/signing_with_blobs/) e [Signing Containers](https://docs.sigstore.dev/cosign/signing/signing_with_containers/).
 
@@ -983,6 +983,31 @@ Os dois bundles foram baixados e inspecionados. Os certificados emitidos pelo Fu
 | `image.sigstore.json` | 4528044515 | `dsse` |
 
 O relatório `cosign-verification.json` registrou a verificação bem-sucedida do mesmo digest publicado. Os bundles e metadados da execução podem ser consultados nos artefatos da página do workflow durante seu período de retenção.
+
+### Attestation SPDX do SBOM
+
+O job `sign-image` baixa o artefato `wolfi-supply-chain-<run-id>` da mesma execução. Ele usa o `sbom/sbom-x86_64.spdx.json` gerado pelo apko para a imagem `amd64`. O Cosign cria e assina uma declaração in-toto com o digest do manifesto publicado no campo `subject` e o SBOM original como `predicate`, do tipo `https://spdx.dev/Document`.
+
+```bash
+cosign attest --yes \
+  --type spdxjson \
+  --predicate sbom-x86_64.spdx.json \
+  --bundle sbom-attestation.sigstore.json \
+  "$IMAGE_REFERENCE"
+```
+
+O job `verify-published-image` consulta a attestation no GHCR com acesso de leitura e usa a mesma política de identidade das assinaturas. Ele exige que pelo menos uma declaração verificada contenha o tipo SPDX, o digest publicado e um predicado JSON igual ao SBOM do build. A comparação ignora a formatação e a ordem das chaves, preservando a comparação do conteúdo. Essa etapa precisa passar para que o workflow prossiga ao pull e à validação do runtime.
+
+```bash
+cosign verify-attestation \
+  --type spdxjson \
+  --check-claims=true \
+  --certificate-identity 'https://github.com/LuizArtur29/devops-playground/.github/workflows/container-build.yml@refs/heads/dev' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+  "$IMAGE_REFERENCE"
+```
+
+O artefato `cosign-sbom-attestation-<run-id>` contém o bundle assinado. O artefato `cosign-sbom-verification-<run-id>` contém a saída do verificador e a declaração in-toto selecionada, já decodificada. Ambos têm retenção de 14 dias. A proveniência do build será um predicado adicional em uma etapa própria.
 
 ---
 
@@ -1031,7 +1056,8 @@ Etapas da supply chain:
 - [x] Implementar assinaturas keyless Cosign do arquivo OCI antes da publicação e da imagem no GHCR com verificação da identidade do workflow.
 - [ ] Integrar attestations às imagens de release.
 - [x] Implementar a publicação da imagem OCI validada no GHCR e a verificação por digest em um runner independente.
-- [ ] Vincular SBOM e proveniência ao digest publicado.
+- [x] Implementar a attestation do SBOM SPDX vinculada ao digest publicado, com verificação independente.
+- [ ] Vincular a proveniência do build ao digest publicado.
 - [ ] Fazer a comparação controlada entre `openjdk-21-jre` e `openjdk-21-jre-base` com os mesmos testes.
 
 Fluxo alvo:
@@ -1046,8 +1072,9 @@ GitHub Actions
   ├── validate-image.sh
   ├── SBOM + análise de vulnerabilidades
   ├── push em dev: OCI validada -> assinatura do arquivo -> verificação do arquivo
-  │     -> GHCR -> assinatura do digest -> verificação da imagem -> pull por digest
-  └── release: attestations e política de promoção (futuro)
+  │     -> GHCR -> assinatura do digest + attestation SPDX
+  │     -> verificação da assinatura e do SBOM -> pull por digest
+  └── release: proveniência do build e política de promoção (futuro)
 ```
 
 ---
