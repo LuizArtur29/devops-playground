@@ -54,6 +54,7 @@ jobs:
           set -euo pipefail
 
           sh -n scripts/build-image.sh
+          bash -n scripts/generate-build-provenance.sh
           bash -n scripts/validate-image.sh
           test -x scripts/build-image.sh
           test -x scripts/validate-image.sh
@@ -80,6 +81,7 @@ jobs:
         shell: bash
         env:
           APKO_LOCK_MODE: regenerate
+          BUILD_INPUTS_FILE: ${{ runner.temp }}/wolfi-build-inputs.json
         run: |
           set -euo pipefail
           ./scripts/build-image.sh
@@ -117,6 +119,13 @@ jobs:
           done
 
           jq -e '.contents.packages | length > 0' ci-artifacts/apko.lock.json
+
+      - name: Generate build provenance predicate
+        if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+        shell: bash
+        run: |
+          bash scripts/generate-build-provenance.sh "$RUNNER_TEMP/wolfi-build-inputs.json" ci-artifacts \
+            > ci-artifacts/build-provenance.json
 
       - name: Upload supply chain artifacts
         uses: actions/upload-artifact@v4
@@ -264,6 +273,7 @@ jobs:
     outputs:
       image-reference: ${{ steps.publish.outputs.reference }}
       image-id: ${{ steps.publish.outputs.image-id }}
+      provenance-sha256: ${{ steps.check-provenance.outputs.sha256 }}
 
     steps:
       - name: Download validated OCI image
@@ -271,6 +281,12 @@ jobs:
         with:
           name: validated-wolfi-image-${{ github.run_id }}
           path: validated-image
+
+      - name: Download build evidence
+        uses: actions/download-artifact@v4
+        with:
+          name: wolfi-supply-chain-${{ github.run_id }}
+          path: build-evidence
 
       - name: Download OCI archive signature bundle
         uses: actions/download-artifact@v4
@@ -341,6 +357,22 @@ jobs:
           test "$(docker image inspect helpdesk-api:wolfi-amd64 --format '{{.Id}}')" = \
             "$(cat image-id.txt)"
 
+      - name: Match build provenance to the verified archive
+        id: check-provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          predicate=build-evidence/build-provenance.json
+          read -r archive_sha _ < validated-image/helpdesk-api.tar.sha256
+          jq -e --arg sha "$archive_sha" '
+            [.runDetails.byproducts[] | select(.name == "helpdesk-api.tar") | .digest.sha256]
+            == [$sha]
+          ' "$predicate" > /dev/null
+
+          sha256=$(sha256sum < "$predicate")
+          printf 'sha256=%s\n' "${sha256%% *}" >> "$GITHUB_OUTPUT"
+
       - name: Log in to GHCR
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
@@ -385,7 +417,7 @@ jobs:
           retention-days: 14
 
   sign-image:
-    name: Sign published OCI image and attest SBOM
+    name: Sign published OCI image and attest SBOM and provenance
     needs: publish-image
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -394,7 +426,7 @@ jobs:
       id-token: write
 
     steps:
-      - name: Download build SBOM
+      - name: Download build evidence
         uses: actions/download-artifact@v4
         with:
           name: wolfi-supply-chain-${{ github.run_id }}
@@ -456,8 +488,34 @@ jobs:
           retention-days: 14
           overwrite: true
 
+      - name: Attest build provenance for the published digest
+        shell: bash
+        env:
+          IMAGE_REFERENCE: ${{ needs.publish-image.outputs.image-reference }}
+          PROVENANCE_SHA256: ${{ needs.publish-image.outputs.provenance-sha256 }}
+        run: |
+          set -euo pipefail
+
+          predicate=build-evidence/build-provenance.json
+          printf '%s  %s\n' "$PROVENANCE_SHA256" "$predicate" | sha256sum --check
+
+          cosign attest --yes \
+            --type slsaprovenance1 \
+            --predicate "$predicate" \
+            --bundle provenance-attestation.sigstore.json \
+            "$IMAGE_REFERENCE"
+
+      - name: Upload build provenance attestation bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: cosign-provenance-attestation-${{ github.run_id }}
+          path: provenance-attestation.sigstore.json
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
   verify-published-image:
-    name: Verify published image signature, SBOM and runtime
+    name: Verify published image signature, SBOM, provenance and runtime
     needs: [publish-image, sign-image]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -471,7 +529,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download original build SBOM
+      - name: Download original build evidence
         uses: actions/download-artifact@v4
         with:
           name: wolfi-supply-chain-${{ github.run_id }}
@@ -545,6 +603,52 @@ jobs:
             cosign-sbom-verification.jsonl > verified-sbom-statement.json
 
           echo "Verified SPDX attestation matches the published image and the build SBOM"
+
+      - name: Verify published build provenance attestation
+        shell: bash
+        env:
+          IMAGE_REFERENCE: ${{ needs.publish-image.outputs.image-reference }}
+          PROVENANCE_SHA256: ${{ needs.publish-image.outputs.provenance-sha256 }}
+        run: |
+          set -euo pipefail
+
+          predicate=build-evidence/build-provenance.json
+          printf '%s  %s\n' "$PROVENANCE_SHA256" "$predicate" | sha256sum --check
+
+          cosign verify-attestation \
+            --type slsaprovenance1 \
+            --check-claims=true \
+            --certificate-identity "$EXPECTED_SIGNER_IDENTITY" \
+            --certificate-oidc-issuer "$EXPECTED_SIGNER_ISSUER" \
+            "$IMAGE_REFERENCE" > cosign-provenance-verification.jsonl
+
+          source_uri="git+${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}@${GITHUB_REF}"
+          jq -es \
+            --arg digest "${IMAGE_REFERENCE##*@sha256:}" \
+            --arg source "$source_uri" \
+            --arg commit "$GITHUB_SHA" \
+            --slurpfile original "$predicate" \
+            'map(.payload | @base64d | fromjson)
+             | map(select(
+                 .predicateType == "https://slsa.dev/provenance/v1"
+                 and any(.subject[]; .digest.sha256 == $digest)
+                 and .predicate == $original[0]
+                 and any(.predicate.buildDefinition.resolvedDependencies[];
+                         .uri == $source and .digest.gitCommit == $commit)
+               ))
+             | first // error("No verified provenance matches the published digest, original predicate and source commit")' \
+            cosign-provenance-verification.jsonl > verified-provenance-statement.json
+
+      - name: Upload build provenance verification evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: cosign-provenance-verification-${{ github.run_id }}
+          path: |
+            cosign-provenance-verification.jsonl
+            verified-provenance-statement.json
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
 
       - name: Pull and validate published image
         shell: bash

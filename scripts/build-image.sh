@@ -209,6 +209,17 @@ echo "==> Loading OCI image into Docker"
 docker load \
     -i "$BACKEND_DIR/helpdesk-api.tar"
 
+if [ -n "${BUILD_INPUTS_FILE:-}" ]; then
+    jq -n \
+        --arg lockMode "$APKO_LOCK_MODE" \
+        --arg architecture "${FINAL_IMAGE##*-}" \
+        --arg wolfi "$WOLFI_IMAGE" \
+        --arg melange "$MELANGE_IMAGE" \
+        --arg apko "$APKO_IMAGE" \
+        '{lockMode: $lockMode, architecture: $architecture, toolImages: [$wolfi, $melange, $apko]}' \
+        > "$BUILD_INPUTS_FILE"
+fi
+
 # ============================================================
 # Build summary
 # ============================================================

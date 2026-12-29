@@ -1007,7 +1007,43 @@ cosign verify-attestation \
   "$IMAGE_REFERENCE"
 ```
 
-O artefato `cosign-sbom-attestation-<run-id>` contém o bundle assinado. O artefato `cosign-sbom-verification-<run-id>` contém a saída do verificador e a declaração in-toto selecionada, já decodificada. Ambos têm retenção de 14 dias. A proveniência do build será um predicado adicional em uma etapa própria.
+O artefato `cosign-sbom-attestation-<run-id>` contém o bundle assinado. O artefato `cosign-sbom-verification-<run-id>` contém a saída do verificador e a declaração in-toto selecionada, já decodificada. Ambos têm retenção de 14 dias.
+
+### Proveniência do build
+
+Nos pushes em `dev`, o workflow cria uma attestation independente com o predicado [SLSA Build Provenance v1](https://slsa.dev/spec/v1.2/build-provenance). O SBOM informa os componentes da imagem. A proveniência registra o commit, os parâmetros, as ferramentas e a execução que a produziu.
+
+1. `container-build` exporta a arquitetura, o modo efetivo do lockfile e as referências das ferramentas usadas por `build-image.sh`. O gerador confere o commit do checkout contra `GITHUB_SHA` e grava `build-provenance.json` no artefato `wolfi-supply-chain-<run-id>`.
+2. `publish-image` verifica a assinatura e o SHA-256 do tar OCI, confere esse mesmo SHA-256 nos subprodutos da proveniência e disponibiliza o checksum do predicado. O push fornece a referência imutável `ghcr.io/<owner>/<repo>/helpdesk-api@sha256:<digest>`.
+3. `sign-image` confere o checksum do predicado e usa `cosign attest --type slsaprovenance1` com a referência imutável. O Cosign vincula o digest do **manifesto publicado** ao campo `subject[].digest.sha256` da declaração in-toto. O checksum do **arquivo tar** permanece em `predicate.runDetails.byproducts`, junto aos checksums do lockfile e dos SBOMs.
+4. `verify-published-image`, com acesso de leitura, usa a política de identidade do workflow em `dev` e do emissor OIDC do GitHub. Exige o tipo `https://slsa.dev/provenance/v1`, o digest publicado, o predicado original e o commit esperado. A verificação precisa passar antes de baixar e testar a imagem.
+
+O bundle assinado fica em `cosign-provenance-attestation-<run-id>`. A saída do Cosign e a declaração in-toto verificada ficam em `cosign-provenance-verification-<run-id>`, com retenção de 14 dias para ambos os artefatos.
+
+#### Tipo de build Wolfi
+
+O tipo de build abrange o empacotamento do Help Desk API com Maven, Melange e apko para `amd64`. Os parâmetros externos registram o repositório, a ref e o evento. Os parâmetros internos registram o workflow, seu commit, a arquitetura e o modo de lockfile. As dependências resolvidas registram o commit de origem e os digests das imagens Wolfi, Melange e apko usadas pelo script. A lista cobre essas entradas conhecidas e os hashes dos principais subprodutos.
+
+#### Builder GitHub Actions
+
+O builder identificado é o job `container-build` do workflow `Container Build CI`, executado em um runner GitHub-hosted `ubuntu-24.04`. A confiança inclui o runner, o workflow do repositório e os jobs que verificam o tar e assinam o predicado. `runDetails.metadata.invocationId` aponta para a tentativa que gerou o predicado. Em uma reexecução parcial, o predicado pode manter a tentativa original enquanto a assinatura ou a verificação ocorre em uma tentativa posterior. O projeto usa o formato SLSA v1 sem reivindicar um nível SLSA.
+
+#### Verificação por digest
+
+Com o Cosign instalado, use o valor de `image-reference.txt` do artefato de publicação como `IMAGE_REFERENCE`. A verificação do workflow também compara o predicado retornado com o original, disponível no artefato do build.
+
+```bash
+cosign verify-attestation \
+  --type slsaprovenance1 \
+  --check-claims=true \
+  --certificate-identity 'https://github.com/LuizArtur29/devops-playground/.github/workflows/container-build.yml@refs/heads/dev' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+  "$IMAGE_REFERENCE"
+```
+
+#### Validação local
+
+O build Docker em modo `regenerate` e o validador de runtime passaram. O gerador registrou os checksums do tar, do lockfile e dos dois SBOMs produzidos. Com o manifesto extraído da imagem local, o Cosign assinou e verificou a attestation em um bundle local usando uma chave descartável. O Cosign rejeitou o manifesto alterado. Os testes do workflow também confirmaram a rejeição de checksum, digest, tipo, predicado ou commit divergente e de saída vazia ou falha do Cosign. A execução keyless com GitHub OIDC e GHCR será validada em um push futuro em `dev`.
 
 ---
 
@@ -1057,7 +1093,7 @@ Etapas da supply chain:
 - [ ] Integrar attestations às imagens de release.
 - [x] Implementar a publicação da imagem OCI validada no GHCR e a verificação por digest em um runner independente.
 - [x] Implementar a attestation do SBOM SPDX vinculada ao digest publicado, com verificação independente.
-- [ ] Vincular a proveniência do build ao digest publicado.
+- [x] Implementar a proveniência do build vinculada ao digest publicado, com verificação independente.
 - [ ] Fazer a comparação controlada entre `openjdk-21-jre` e `openjdk-21-jre-base` com os mesmos testes.
 
 Fluxo alvo:
@@ -1072,9 +1108,9 @@ GitHub Actions
   ├── validate-image.sh
   ├── SBOM + análise de vulnerabilidades
   ├── push em dev: OCI validada -> assinatura do arquivo -> verificação do arquivo
-  │     -> GHCR -> assinatura do digest + attestation SPDX
-  │     -> verificação da assinatura e do SBOM -> pull por digest
-  └── release: proveniência do build e política de promoção (futuro)
+  │     -> GHCR -> assinatura do digest + attestations de SBOM e proveniência
+  │     -> verificação da assinatura e das attestations -> pull por digest
+  └── release: attestations e política de promoção (futuro)
 ```
 
 ---
